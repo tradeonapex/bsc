@@ -44,10 +44,12 @@ var (
 	blockFactsTxFailed   = metrics.NewRegisteredCounter("click/blockfacts/tx_trace_failed", nil)
 	blockFactsServed     = metrics.NewRegisteredCounter("click/blockfacts/served", nil)
 	blockFactsFallback   = metrics.NewRegisteredCounter("click/blockfacts/fallback", nil)
-	// Frames of a transaction whose frame hooks went out of step; its diff is still kept.
-	blockFactsFramesFailed = metrics.NewRegisteredCounter("click/blockfacts/frames_failed", nil)
-	// clickBlockFacts requests refused because a transaction of the block has failed frames.
-	blockFactsFramesRefused = metrics.NewRegisteredCounter("click/blockfacts/frames_refused", nil)
+
+	// The clickBlockFacts counters. served and fallback above count only the prestate request.
+	blockFactsFramesServed  = metrics.NewRegisteredCounter("click/blockfacts/frames_served", nil)
+	blockFactsFramesMiss    = metrics.NewRegisteredCounter("click/blockfacts/frames_miss", nil)    // block not in the buffer
+	blockFactsFramesRefused = metrics.NewRegisteredCounter("click/blockfacts/frames_refused", nil) // block buffered, a tx's frames failed
+	blockFactsFramesFailed  = metrics.NewRegisteredCounter("click/blockfacts/frames_failed", nil)  // per tx, when it is recorded
 )
 
 // activeBlockFacts is the process's one collector. The API reaches it here, because the live
@@ -254,7 +256,7 @@ func (c *blockFactsCollector) onEnter(depth int, typ byte, from common.Address, 
 	if value == nil || value.Sign() == 0 {
 		return
 	}
-	c.frames = append(c.frames, ValueFrame{Kind: kind, From: from, To: to, Value: (*hexutil.Big)(value)})
+	c.frames = append(c.frames, ValueFrame{Kind: kind, From: from, To: to, Value: (*hexutil.Big)(new(big.Int).Set(value))})
 }
 
 // onExit closes a frame. A reverted frame drops every value frame of its subtree.
@@ -369,12 +371,16 @@ func NewBlockFactsDebugAPI(live *tracers.API) *BlockFactsDebugAPI {
 // TraceBlockByHash returns the sealed facts of the block with hash when config asks for exactly
 // what the collector recorded, and a live trace otherwise. The prestate answer has the live
 // answer's shape. Only the buffer holds the clickBlockFacts answer, so a miss there is an error,
-// and so is a block with any transaction whose frames failed.
+// and so is a block with any transaction whose frames failed, and a request with options.
 func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracers.TraceConfig) (any, error) {
-	if blockFactsTraceConfig(config) {
+	isFacts, err := blockFactsTraceConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	if isFacts {
 		facts := lookupBlockFacts(hash)
 		if facts == nil {
-			blockFactsFallback.Inc(1)
+			blockFactsFramesMiss.Inc(1)
 			return nil, fmt.Errorf("%s: block %s is not in the buffer", BlockFactsName, hash)
 		}
 		out := make([]BlockFactsFramesTx, len(facts))
@@ -389,7 +395,7 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 			}
 			out[i] = BlockFactsFramesTx{TxHash: f.hash, Result: BlockFactsResult{Diff: f.diff, Frames: frames}}
 		}
-		blockFactsServed.Inc(1)
+		blockFactsFramesServed.Inc(1)
 		return out, nil
 	}
 	if sealedTraceConfig(config) {
@@ -406,20 +412,23 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 	return a.live.TraceBlockByHash(ctx, hash, config)
 }
 
-// blockFactsTraceConfig reports whether config asks for the clickBlockFacts tracer with no
-// options. The timeout is ignored, as for the prestate request.
-func blockFactsTraceConfig(config *tracers.TraceConfig) bool {
+// blockFactsTraceConfig reports whether config asks for the clickBlockFacts tracer. That tracer
+// takes no options, so a request with any is an error. The timeout is ignored, as for the
+// prestate request.
+func blockFactsTraceConfig(config *tracers.TraceConfig) (bool, error) {
 	if config == nil || config.Tracer == nil || *config.Tracer != BlockFactsName {
-		return false
+		return false, nil
 	}
-	if config.Config != nil && *config.Config != (logger.Config{}) {
-		return false
+	var opts map[string]any
+	if len(config.TracerConfig) != 0 {
+		if err := json.Unmarshal(config.TracerConfig, &opts); err != nil {
+			return true, fmt.Errorf("blockfacts: %s tracerConfig: %w", BlockFactsName, err)
+		}
 	}
-	if len(config.TracerConfig) == 0 {
-		return true
+	if (config.Config != nil && *config.Config != (logger.Config{})) || len(opts) != 0 {
+		return true, fmt.Errorf("blockfacts: %s takes no options", BlockFactsName)
 	}
-	var got map[string]any
-	return json.Unmarshal(config.TracerConfig, &got) == nil && len(got) == 0
+	return true, nil
 }
 
 // sealedTraceConfig reports whether config asks for the prestate diff the collector records. The

@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
+	"github.com/ethereum/go-ethereum/metrics"
 )
 
 var (
@@ -356,22 +357,73 @@ func TestBlockFactsAnswerMissIsAnError(t *testing.T) {
 
 func TestBlockFactsTraceConfig(t *testing.T) {
 	cases := []struct {
-		name string
-		body string
-		want bool
+		name    string
+		body    string
+		want    bool
+		wantErr bool
 	}{
-		{"bare tracer", `{"tracer":"clickBlockFacts"}`, true},
-		{"empty tracer config and a timeout", `{"tracer":"clickBlockFacts","timeout":"10s","tracerConfig":{}}`, true},
-		{"null tracer config", `{"tracer":"clickBlockFacts","tracerConfig":null}`, true},
-		{"no config", ``, false},
-		{"prestate request", `{"tracer":"prestateTracer","tracerConfig":{"diffMode":true,"disableCode":true}}`, false},
-		{"tracer option", `{"tracer":"clickBlockFacts","tracerConfig":{"diffMode":true}}`, false},
-		{"chain overrides", `{"tracer":"clickBlockFacts","overrides":{"chainId":1}}`, false},
+		{"bare tracer", `{"tracer":"clickBlockFacts"}`, true, false},
+		{"empty tracer config and a timeout", `{"tracer":"clickBlockFacts","timeout":"10s","tracerConfig":{}}`, true, false},
+		{"null tracer config", `{"tracer":"clickBlockFacts","tracerConfig":null}`, true, false},
+		{"no config", ``, false, false},
+		{"prestate request", `{"tracer":"prestateTracer","tracerConfig":{"diffMode":true,"disableCode":true}}`, false, false},
+		{"tracer option", `{"tracer":"clickBlockFacts","tracerConfig":{"diffMode":true}}`, true, true},
+		{"tracer config not an object", `{"tracer":"clickBlockFacts","tracerConfig":[1]}`, true, true},
+		{"logger option", `{"tracer":"clickBlockFacts","enableMemory":true}`, true, true},
+		{"chain overrides", `{"tracer":"clickBlockFacts","overrides":{"chainId":1}}`, true, true},
 	}
 	for _, tc := range cases {
-		if got := blockFactsTraceConfig(traceConfig(t, tc.body)); got != tc.want {
-			t.Errorf("%s: blockFactsTraceConfig = %v, want %v", tc.name, got, tc.want)
+		got, err := blockFactsTraceConfig(traceConfig(t, tc.body))
+		if got != tc.want || (err != nil) != tc.wantErr {
+			t.Errorf("%s: blockFactsTraceConfig = %v, %v; want %v, error %v", tc.name, got, err, tc.want, tc.wantErr)
 		}
+	}
+}
+
+func TestBlockFactsRequestWithOptionsIsAnError(t *testing.T) {
+	block := sealFramesBlock(t)
+	// live is nil: a request handed to it would panic, so an error proves it never got there.
+	_, err := NewBlockFactsDebugAPI(nil).TraceBlockByHash(context.Background(), block.Hash(), traceConfig(t, `{"tracer":"clickBlockFacts","tracerConfig":{"onlyTopCall":true}}`))
+	if err == nil || err.Error() != "blockfacts: clickBlockFacts takes no options" {
+		t.Fatalf("err = %v, want takes no options", err)
+	}
+}
+
+// TestBlockFactsRequestsLeavePrestateCounters checks that clickBlockFacts requests count only in
+// their own counters: served and fallback measure the prestate path.
+func TestBlockFactsRequestsLeavePrestateCounters(t *testing.T) {
+	block := sealFramesBlock(t)
+	api := NewBlockFactsDebugAPI(nil)
+	request := traceConfig(t, `{"tracer":"clickBlockFacts"}`)
+	counters := []*metrics.Counter{blockFactsServed, blockFactsFallback, blockFactsFramesServed, blockFactsFramesMiss}
+	before := make([]int64, len(counters))
+	for i, c := range counters {
+		before[i] = c.Snapshot().Count()
+	}
+	if _, err := api.TraceBlockByHash(context.Background(), block.Hash(), request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.TraceBlockByHash(context.Background(), common.HexToHash("0x01"), request); err == nil {
+		t.Fatal("a block outside the buffer was answered")
+	}
+	for i, want := range []int64{0, 0, 1, 1} {
+		if got := counters[i].Snapshot().Count() - before[i]; got != want {
+			t.Errorf("counter %d rose by %d, want %d (served, fallback, frames_served, frames_miss)", i, got, want)
+		}
+	}
+}
+
+func TestValueFrameCopiesValue(t *testing.T) {
+	c := newTestCollector(t, 4)
+	tx := testBlock(1, 0).Transactions()[0]
+	beginTestTx(c, tx)
+	value := big.NewInt(1000)
+	c.onEnter(0, byte(vm.CALL), addrSender, addrA, nil, 0, value)
+	value.SetInt64(1)
+	c.onExit(0, nil, 0, nil, false)
+	c.onTxEnd(&types.Receipt{}, nil)
+	if got := c.pending[tx.Hash()].frames[0].Value.ToInt(); got.Int64() != 1000 {
+		t.Fatalf("frame value = %v, want 1000: the hook's pointer was kept", got)
 	}
 }
 
