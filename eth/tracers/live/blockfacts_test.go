@@ -32,8 +32,8 @@ func testBlock(number int64, nonces ...uint64) *types.Block {
 	return types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number)}).WithBody(types.Body{Transactions: txs})
 }
 
-func factsDiff(s string) json.RawMessage {
-	return json.RawMessage(`{"post":{},"pre":{"` + s + `":{}}}`)
+func factsDiff(s string) txFacts {
+	return txFacts{diff: json.RawMessage(`{"post":{},"pre":{"` + s + `":{}}}`), framesOK: true}
 }
 
 func TestSealKeepsOnlyBlockTransactionsInOrder(t *testing.T) {
@@ -47,7 +47,7 @@ func TestSealKeepsOnlyBlockTransactionsInOrder(t *testing.T) {
 	sealViaHooks(c, block)
 
 	got := lookupBlockFacts(block.Hash())
-	if len(got) != 2 || got[0].TxHash != txs[0].Hash() || got[1].TxHash != txs[1].Hash() {
+	if len(got) != 2 || got[0].hash != txs[0].Hash() || got[1].hash != txs[1].Hash() {
 		t.Fatalf("facts not aligned with block order: %+v", got)
 	}
 	if len(c.pending) != 0 {
