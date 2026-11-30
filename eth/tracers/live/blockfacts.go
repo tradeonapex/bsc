@@ -291,8 +291,8 @@ func (c *blockFactsCollector) onBlockStart(ev tracing.BlockEvent) {
 
 // onBlockEnd seals the block that just executed. A block that failed is not stored.
 //
-// It runs after the block is written but before the chain head event, so the facts are served by
-// the time newHeads announces the block.
+// It runs after the block is written, a few microseconds after the chain event that drives newHeads.
+// A client that asks the instant newHeads arrives can miss the block, and must fall back.
 func (c *blockFactsCollector) onBlockEnd(err error) {
 	block := c.block
 	c.block = nil
