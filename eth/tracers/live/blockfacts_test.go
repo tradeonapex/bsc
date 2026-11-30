@@ -33,7 +33,7 @@ func testBlock(number int64, nonces ...uint64) *types.Block {
 }
 
 func factsDiff(s string) txFacts {
-	return txFacts{diff: json.RawMessage(`{"post":{},"pre":{"` + s + `":{}}}`)}
+	return txFacts{diff: json.RawMessage(`{"post":{},"pre":{"` + s + `":{}}}`), framesOK: true}
 }
 
 func TestSealKeepsOnlyBlockTransactionsInOrder(t *testing.T) {

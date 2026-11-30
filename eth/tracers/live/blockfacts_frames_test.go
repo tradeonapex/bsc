@@ -206,7 +206,7 @@ func TestFramesOutsideTransactionAreIgnored(t *testing.T) {
 	}
 }
 
-func TestFramesOutOfStepDropTransaction(t *testing.T) {
+func TestFramesOutOfStepKeepDiffAndFailFrames(t *testing.T) {
 	cases := []struct {
 		name   string
 		events []frameEvent
@@ -220,10 +220,52 @@ func TestFramesOutOfStepDropTransaction(t *testing.T) {
 			c := newTestCollector(t, 4)
 			tx := testBlock(1, 0).Transactions()[0]
 			runTestTx(c, tx, tc.events, nil)
-			if _, ok := c.pending[tx.Hash()]; ok {
-				t.Fatal("a transaction with untrusted frames was recorded")
+			got, ok := c.pending[tx.Hash()]
+			if !ok || got.diff == nil {
+				t.Fatal("the diff of a transaction with untrusted frames was dropped")
+			}
+			if got.framesOK || got.frames != nil {
+				t.Fatalf("untrusted frames kept: framesOK %v, frames %s", got.framesOK, frameJSON(t, got.frames))
 			}
 		})
+	}
+}
+
+// TestFailedFramesKeepPrestateAnswer seals a block whose second transaction's frame hooks went out
+// of step. The prestate answer is unchanged, and only the clickBlockFacts answer is refused.
+func TestFailedFramesKeepPrestateAnswer(t *testing.T) {
+	c := newTestCollector(t, 4)
+	block := testBlock(1, 0, 1)
+	txs := block.Transactions()
+	c.onBlockStart(tracing.BlockEvent{Block: block})
+	runTestTx(c, txs[0], []frameEvent{enter(vm.CALL, addrSender, addrA, 1000), exit()}, nil)
+	runTestTx(c, txs[1], []frameEvent{enter(vm.CALL, addrSender, addrA, 5)}, nil) // never exits
+	c.onBlockEnd(nil)
+
+	// live is nil: a request that reached it would panic, so an answer proves the buffer answered.
+	api := NewBlockFactsDebugAPI(nil)
+	got, err := api.TraceBlockByHash(context.Background(), block.Hash(), traceConfig(t, `{"tracer":"prestateTracer","tracerConfig":{"diffMode":true,"disableCode":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[` +
+		`{"txHash":"` + txs[0].Hash().Hex() + `","result":{"post":{},"pre":{"` + txs[0].Hash().Hex() + `":{}}}},` +
+		`{"txHash":"` + txs[1].Hash().Hex() + `","result":{"post":{},"pre":{"` + txs[1].Hash().Hex() + `":{}}}}` +
+		`]`
+	if string(body) != want {
+		t.Fatalf("prestate answer changed:\n got %s\nwant %s", body, want)
+	}
+
+	refused := blockFactsFramesRefused.Snapshot().Count()
+	if _, err := api.TraceBlockByHash(context.Background(), block.Hash(), traceConfig(t, `{"tracer":"clickBlockFacts"}`)); err == nil {
+		t.Fatal("a block with failed frames was answered")
+	}
+	if n := blockFactsFramesRefused.Snapshot().Count() - refused; n != 1 {
+		t.Fatalf("frames_refused rose by %d, want 1", n)
 	}
 }
 

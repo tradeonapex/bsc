@@ -44,6 +44,10 @@ var (
 	blockFactsTxFailed   = metrics.NewRegisteredCounter("click/blockfacts/tx_trace_failed", nil)
 	blockFactsServed     = metrics.NewRegisteredCounter("click/blockfacts/served", nil)
 	blockFactsFallback   = metrics.NewRegisteredCounter("click/blockfacts/fallback", nil)
+	// Frames of a transaction whose frame hooks went out of step; its diff is still kept.
+	blockFactsFramesFailed = metrics.NewRegisteredCounter("click/blockfacts/frames_failed", nil)
+	// clickBlockFacts requests refused because a transaction of the block has failed frames.
+	blockFactsFramesRefused = metrics.NewRegisteredCounter("click/blockfacts/frames_refused", nil)
 )
 
 // activeBlockFacts is the process's one collector. The API reaches it here, because the live
@@ -94,8 +98,11 @@ type ValueFrame struct {
 
 // txFacts is what the collector records for one transaction.
 type txFacts struct {
-	diff   json.RawMessage
-	frames []ValueFrame
+	diff json.RawMessage
+	// framesOK is false when the frame hooks went out of step. frames is then not served; the
+	// diff still is. A transaction that moved no coin has framesOK set and no frames.
+	framesOK bool
+	frames   []ValueFrame
 }
 
 // sealedTx is one transaction of a sealed block.
@@ -202,15 +209,16 @@ func (c *blockFactsCollector) onTxEnd(receipt *types.Receipt, err error) {
 		return
 	}
 	if c.framesBroken || len(c.marks) != 0 {
-		log.Error("blockfacts: call frames out of step, transaction dropped", "tx", c.txHash, "open", len(c.marks))
-		blockFactsTxFailed.Inc(1)
+		log.Error("blockfacts: call frames out of step, frames not served", "tx", c.txHash, "open", len(c.marks))
+		blockFactsFramesFailed.Inc(1)
+		c.pending[c.txHash] = txFacts{diff: result}
 		return
 	}
 	var frames []ValueFrame
 	if len(c.frames) > 0 {
 		frames = append(make([]ValueFrame, 0, len(c.frames)), c.frames...)
 	}
-	c.pending[c.txHash] = txFacts{diff: result, frames: frames}
+	c.pending[c.txHash] = txFacts{diff: result, framesOK: true, frames: frames}
 }
 
 func (c *blockFactsCollector) resetFrames() {
@@ -360,7 +368,8 @@ func NewBlockFactsDebugAPI(live *tracers.API) *BlockFactsDebugAPI {
 
 // TraceBlockByHash returns the sealed facts of the block with hash when config asks for exactly
 // what the collector recorded, and a live trace otherwise. The prestate answer has the live
-// answer's shape. Only the buffer holds the clickBlockFacts answer, so a miss there is an error.
+// answer's shape. Only the buffer holds the clickBlockFacts answer, so a miss there is an error,
+// and so is a block with any transaction whose frames failed.
 func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracers.TraceConfig) (any, error) {
 	if blockFactsTraceConfig(config) {
 		facts := lookupBlockFacts(hash)
@@ -368,15 +377,19 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 			blockFactsFallback.Inc(1)
 			return nil, fmt.Errorf("%s: block %s is not in the buffer", BlockFactsName, hash)
 		}
-		blockFactsServed.Inc(1)
 		out := make([]BlockFactsFramesTx, len(facts))
 		for i, f := range facts {
+			if !f.framesOK {
+				blockFactsFramesRefused.Inc(1)
+				return nil, fmt.Errorf("%s: block %s: transaction %s has no trusted frames", BlockFactsName, hash, f.hash)
+			}
 			frames := f.frames
 			if frames == nil {
 				frames = []ValueFrame{}
 			}
 			out[i] = BlockFactsFramesTx{TxHash: f.hash, Result: BlockFactsResult{Diff: f.diff, Frames: frames}}
 		}
+		blockFactsServed.Inc(1)
 		return out, nil
 	}
 	if sealedTraceConfig(config) {
