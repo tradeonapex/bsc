@@ -68,8 +68,8 @@ func TestImportSealsEveryBlock(t *testing.T) {
 			t.Fatalf("block %d: %d diffs for %d transactions", block.NumberU64(), len(facts), len(block.Transactions()))
 		}
 		for i, tx := range block.Transactions() {
-			if facts[i].TxHash != tx.Hash() {
-				t.Fatalf("block %d tx %d: diff for %s, want %s", block.NumberU64(), i, facts[i].TxHash, tx.Hash())
+			if facts[i].hash != tx.Hash() {
+				t.Fatalf("block %d tx %d: diff for %s, want %s", block.NumberU64(), i, facts[i].hash, tx.Hash())
 			}
 		}
 	}
@@ -80,7 +80,7 @@ func TestImportSealsEveryBlock(t *testing.T) {
 			Balance *hexutil.Big `json:"balance"`
 		} `json:"post"`
 	}
-	if err := json.Unmarshal(lookupBlockFacts(blocks[0].Hash())[0].Result, &first); err != nil {
+	if err := json.Unmarshal(lookupBlockFacts(blocks[0].Hash())[0].diff, &first); err != nil {
 		t.Fatal(err)
 	}
 	if got := first.Post[recipient].Balance; got == nil || got.ToInt().Cmp(value) != 0 {
