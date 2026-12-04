@@ -9,6 +9,7 @@
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -116,8 +117,56 @@ type BlockTracesResult struct {
 	// Pre is the default-mode prestate: each account and slot the transaction touched, as it
 	// started. It also holds a slot whose opcode ran out of gas, which geth's tracer leaves out.
 	Pre json.RawMessage `json:"pre"`
-	// Calls is the callTracer result: the frame tree, with every frame kept.
-	Calls json.RawMessage `json:"calls"`
+	// Calls is the callTracer result, flattened: every frame in entry order, with its depth. A
+	// flat list keeps the answer's nesting shallow, however deep the calls go.
+	Calls []FlatCallFrame `json:"calls"`
+}
+
+// FlatCallFrame is one callTracer frame without its children, at its call depth. The top frame
+// is at depth 0.
+type FlatCallFrame struct {
+	Type         string          `json:"type"`
+	From         common.Address  `json:"from"`
+	Gas          hexutil.Uint64  `json:"gas"`
+	GasUsed      hexutil.Uint64  `json:"gasUsed"`
+	To           *common.Address `json:"to,omitempty"`
+	Input        hexutil.Bytes   `json:"input"`
+	Output       hexutil.Bytes   `json:"output,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	RevertReason string          `json:"revertReason,omitempty"`
+	Value        *hexutil.Big    `json:"value,omitempty"`
+	Depth        int             `json:"depth"`
+}
+
+// nestedCallFrame is callTracer's frame as it marshals it, with its children.
+type nestedCallFrame struct {
+	FlatCallFrame
+	Calls []nestedCallFrame `json:"calls,omitempty"`
+}
+
+// flattenCalls lists the frames of the callTracer result raw in entry order, each at its depth.
+func flattenCalls(raw json.RawMessage) ([]FlatCallFrame, error) {
+	var top nestedCallFrame
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, err
+	}
+	var out []FlatCallFrame
+	type open struct {
+		frame *nestedCallFrame
+		depth int
+	}
+	pending := []open{{&top, 0}}
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		flat := next.frame.FlatCallFrame
+		flat.Depth = next.depth
+		out = append(out, flat)
+		for i := len(next.frame.Calls) - 1; i >= 0; i-- {
+			pending = append(pending, open{&next.frame.Calls[i], next.depth + 1})
+		}
+	}
+	return out, nil
 }
 
 // ValueFrame is one native-coin transfer made by one call frame.
@@ -185,7 +234,11 @@ func newBlockFactsCollector(raw json.RawMessage) (*tracing.Hooks, error) {
 		DiskSeconds:   int(defaultDiskWindow / time.Second),
 	}
 	if len(raw) != 0 {
-		if err := json.Unmarshal(raw, &cfg); err != nil {
+		// An unknown key is an error, so a setting this build no longer reads, such as capacity,
+		// stops the node instead of being ignored.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil {
 			return nil, fmt.Errorf("blockfacts: parse config: %w", err)
 		}
 	}
@@ -391,15 +444,21 @@ func (c *blockFactsCollector) onExit(depth int, output []byte, gasUsed uint64, e
 	}
 }
 
-// onOpcode feeds each transaction tracer. The read-set tracer also sees an opcode that failed, as
-// if it had not: an SSTORE that runs out of gas has already read its slot, and geth's tracer
-// skips every opcode with an error, so the slot would be missing from the read set.
+// onOpcode feeds each transaction tracer. The read-set tracer also sees a failed SLOAD or SSTORE as
+// if it had not failed. Such an opcode has already read its slot to price its gas, and geth's
+// tracer skips every opcode with an error, so the slot would be missing from the read set. Every
+// other failed opcode reaches it as it is: a failed CREATE, for one, must not mark an address
+// created.
 func (c *blockFactsCollector) onOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
 	if t := c.tx; t != nil && t.OnOpcode != nil {
 		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
 	}
 	if t := c.pre; t != nil && t.OnOpcode != nil {
-		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, nil)
+		readErr := err
+		if code := vm.OpCode(op); code == vm.SLOAD || code == vm.SSTORE {
+			readErr = nil
+		}
+		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, readErr)
 	}
 	if t := c.calls; t != nil && t.OnOpcode != nil {
 		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
@@ -500,7 +559,13 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 				blockTracesRefused.Inc(1)
 				return nil, fmt.Errorf("%s: block %s: transaction %s has no trusted trace", BlockTracesName, hash, f.hash)
 			}
-			out[i] = BlockTracesTx{TxHash: f.hash, Result: BlockTracesResult{Diff: f.diff, Pre: f.pre, Calls: f.calls}}
+			calls, err := flattenCalls(f.calls)
+			if err != nil {
+				log.Error("blockfacts: a recorded call trace does not flatten", "block", hash, "tx", f.hash, "err", err)
+				blockTracesRefused.Inc(1)
+				return nil, fmt.Errorf("%s: block %s: transaction %s: call trace: %w", BlockTracesName, hash, f.hash, err)
+			}
+			out[i] = BlockTracesTx{TxHash: f.hash, Result: BlockTracesResult{Diff: f.diff, Pre: f.pre, Calls: calls}}
 		}
 		blockTracesServed.Inc(1)
 		return out, nil

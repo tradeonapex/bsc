@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"fmt"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,7 +230,8 @@ func TestBlockTracesAnswerServesEachTransactionsTraceAndRefusesAnUntracedOne(t *
 	c := newTestCollector(t)
 	traced, untraced := testBlock(1, 0), testBlock(2, 1)
 	f := factsDiff("a")
-	f.pre, f.calls = json.RawMessage(`{"r":1}`), json.RawMessage(`{"c":1}`)
+	f.pre = json.RawMessage(`{"r":1}`)
+	f.calls = json.RawMessage(`{"type":"CALL","from":"0x00000000000000000000000000000000000000a1","to":"0x00000000000000000000000000000000000000b2","gas":"0x10","gasUsed":"0x8","input":"0x","calls":[{"type":"STATICCALL","from":"0x00000000000000000000000000000000000000b2","to":"0x00000000000000000000000000000000000000c3","gas":"0x4","gasUsed":"0x2","input":"0x01","calls":[{"type":"CALL","from":"0x00000000000000000000000000000000000000c3","to":"0x00000000000000000000000000000000000000d4","gas":"0x1","gasUsed":"0x1","input":"0x","error":"out of gas"}]},{"type":"DELEGATECALL","from":"0x00000000000000000000000000000000000000b2","to":"0x00000000000000000000000000000000000000e5","gas":"0x3","gasUsed":"0x1","input":"0x"}]}`)
 	c.pending[traced.Transactions()[0].Hash()] = f
 	sealViaHooks(c, traced)
 	c.pending[untraced.Transactions()[0].Hash()] = factsDiff("b")
@@ -241,13 +244,42 @@ func TestBlockTracesAnswerServesEachTransactionsTraceAndRefusesAnUntracedOne(t *
 		t.Fatal(err)
 	}
 	txs, ok := got.([]BlockTracesTx)
-	if !ok || len(txs) != 1 || string(txs[0].Result.Pre) != `{"r":1}` || string(txs[0].Result.Calls) != `{"c":1}` || string(txs[0].Result.Diff) != string(f.diff) {
-		t.Fatalf("got %+v, want the sealed diff, read set and calls", got)
+	if !ok || len(txs) != 1 || string(txs[0].Result.Pre) != `{"r":1}` || string(txs[0].Result.Diff) != string(f.diff) {
+		t.Fatalf("got %+v, want the sealed diff and read set", got)
+	}
+	// The frames come flat, in entry order, each at its depth.
+	var shape []string
+	for _, frame := range txs[0].Result.Calls {
+		shape = append(shape, fmt.Sprintf("%s@%d%s", frame.Type, frame.Depth, frame.Error))
+	}
+	if want := "CALL@0 STATICCALL@1 CALL@2out of gas DELEGATECALL@1"; strings.Join(shape, " ") != want {
+		t.Fatalf("frames %v, want %s", shape, want)
 	}
 	if _, err := api.TraceBlockByHash(context.Background(), untraced.Hash(), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
 		t.Fatal("a block with an untraced transaction was served")
 	}
 	if _, err := api.TraceBlockByHash(context.Background(), common.HexToHash("0x01"), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
 		t.Fatal("a block in neither tier was served")
+	}
+}
+
+func TestFlattenKeepsADeepCallChainFlat(t *testing.T) {
+	const depth = 1024
+	raw := strings.Repeat(`{"type":"CALL","from":"0x00000000000000000000000000000000000000a1","input":"0x","calls":[`, depth) +
+		`{"type":"CALL","from":"0x00000000000000000000000000000000000000a1","input":"0x"}` + strings.Repeat(`]}`, depth)
+	frames, err := flattenCalls(json.RawMessage(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != depth+1 || frames[depth].Depth != depth {
+		t.Fatalf("%d frames, the last at depth %d; want %d frames, the last at %d", len(frames), frames[len(frames)-1].Depth, depth+1, depth)
+	}
+}
+
+func TestConfigRefusesAnUnknownKey(t *testing.T) {
+	activeBlockFacts.Store(nil)
+	t.Cleanup(func() { activeBlockFacts.Store(nil) })
+	if _, err := newBlockFactsCollector(json.RawMessage(`{"capacity":1024}`)); err == nil {
+		t.Fatal("a config with capacity started a collector")
 	}
 }
