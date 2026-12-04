@@ -120,6 +120,9 @@ type BlockTracesResult struct {
 	// Calls is the callTracer result, flattened: every frame in entry order, with its depth. A
 	// flat list keeps the answer's nesting shallow, however deep the calls go.
 	Calls []FlatCallFrame `json:"calls"`
+	// Frames are the value frames clickBlockFacts serves, from the same recorder. Every fork
+	// serves them, so a client never rebuilds them from Calls.
+	Frames []ValueFrame `json:"frames"`
 }
 
 // FlatCallFrame is one callTracer frame without its children, at its call depth. The top frame
@@ -558,7 +561,7 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 		}
 		out := make([]BlockTracesTx, len(facts))
 		for i, f := range facts {
-			if f.pre == nil || f.calls == nil {
+			if f.pre == nil || f.calls == nil || !f.framesOK {
 				blockTracesRefused.Inc(1)
 				return nil, fmt.Errorf("%s: block %s: transaction %s has no trusted trace", BlockTracesName, hash, f.hash)
 			}
@@ -568,7 +571,11 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 				blockTracesRefused.Inc(1)
 				return nil, fmt.Errorf("%s: block %s: transaction %s: call trace: %w", BlockTracesName, hash, f.hash, err)
 			}
-			out[i] = BlockTracesTx{TxHash: f.hash, Result: BlockTracesResult{Diff: f.diff, Pre: f.pre, Calls: calls}}
+			frames := f.frames
+			if frames == nil {
+				frames = []ValueFrame{}
+			}
+			out[i] = BlockTracesTx{TxHash: f.hash, Result: BlockTracesResult{Diff: f.diff, Pre: f.pre, Calls: calls, Frames: frames}}
 		}
 		blockTracesServed.Inc(1)
 		return out, nil
