@@ -145,14 +145,19 @@ func TestImportFramesMatchCallTracer(t *testing.T) {
 	var (
 		chainConfig *params.ChainConfig
 		call        *tracers.Tracer
+		pre         *tracers.Tracer
 		txHash      common.Hash
 		calls       = make(map[common.Hash]json.RawMessage)
+		pres        = make(map[common.Hash]json.RawMessage)
 	)
 	hooks := &tracing.Hooks{
 		OnBlockchainInit: func(cfg *params.ChainConfig) { chainConfig = cfg; facts.OnBlockchainInit(cfg) },
 		OnBlockStart:     facts.OnBlockStart,
 		OnBlockEnd:       facts.OnBlockEnd,
-		OnOpcode:         facts.OnOpcode,
+		OnOpcode: func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			facts.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
+			pre.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
+		},
 		OnTxStart: func(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 			facts.OnTxStart(env, tx, from)
 			txHash = tx.Hash()
@@ -160,6 +165,10 @@ func TestImportFramesMatchCallTracer(t *testing.T) {
 				t.Fatal(err)
 			}
 			call.OnTxStart(env, tx, from)
+			if pre, err = tracers.DefaultDirectory.New("prestateTracer", &tracers.Context{TxHash: txHash}, blockFactsReadSetConfig, chainConfig); err != nil {
+				t.Fatal(err)
+			}
+			pre.OnTxStart(env, tx, from)
 		},
 		OnTxEnd: func(receipt *types.Receipt, err error) {
 			facts.OnTxEnd(receipt, err)
@@ -169,6 +178,10 @@ func TestImportFramesMatchCallTracer(t *testing.T) {
 				t.Fatal(rerr)
 			}
 			calls[txHash] = result
+			pre.OnTxEnd(receipt, err)
+			if pres[txHash], rerr = pre.GetResult(); rerr != nil {
+				t.Fatal(rerr)
+			}
 		},
 		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
 			facts.OnEnter(depth, typ, from, to, input, gas, value)
@@ -199,6 +212,12 @@ func TestImportFramesMatchCallTracer(t *testing.T) {
 			if !reflect.DeepEqual(tx.frames, want) {
 				t.Errorf("block %d tx %d:\n got %s\nwant %s", block.NumberU64(), i, frameJSON(t, tx.frames), frameJSON(t, want))
 			}
+			if !jsonEqual(t, tx.calls, calls[tx.hash]) {
+				t.Errorf("block %d tx %d: recorded calls differ from callTracer:\n got %s\nwant %s", block.NumberU64(), i, tx.calls, calls[tx.hash])
+			}
+			if !jsonEqual(t, tx.pre, pres[tx.hash]) {
+				t.Errorf("block %d tx %d: recorded read set differs from prestateTracer:\n got %s\nwant %s", block.NumberU64(), i, tx.pre, pres[tx.hash])
+			}
 			if len(tx.frames) != wantCounts[b][i] {
 				t.Errorf("block %d tx %d: %d frames, want %d: %s", block.NumberU64(), i, len(tx.frames), wantCounts[b][i], frameJSON(t, tx.frames))
 			}
@@ -206,26 +225,90 @@ func TestImportFramesMatchCallTracer(t *testing.T) {
 	}
 }
 
-// BenchmarkImportBlockFacts measures what the frame hooks add to a block import: the same chain of
-// 100-transaction blocks is imported with the full tracer, and with the tracer minus OnEnter and OnExit.
+// jsonEqual reports whether a and b hold the same JSON value.
+func jsonEqual(t *testing.T, a, b json.RawMessage) bool {
+	t.Helper()
+	var x, y any
+	if err := json.Unmarshal(a, &x); err != nil {
+		t.Fatalf("%s: %v", a, err)
+	}
+	if err := json.Unmarshal(b, &y); err != nil {
+		t.Fatalf("%s: %v", b, err)
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+// TestImportReadSetHoldsTheSlotOfAnSStoreThatRanOutOfGas imports a transaction whose SSTORE runs
+// out of gas. geth's prestate tracer skips the failed opcode, so its read set lacks the slot. The
+// recorded read set holds it, at its value before the transaction.
+func TestImportReadSetHoldsTheSlotOfAnSStoreThatRanOutOfGas(t *testing.T) {
+	activeBlockFacts.Store(nil)
+	t.Cleanup(func() { activeBlockFacts.Store(nil) })
+	var (
+		key, _  = crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+		sender  = crypto.PubkeyToAddress(key.PublicKey)
+		slotter = common.HexToAddress("0x00000000000000000000000000000000000f0000")
+		config  = *params.AllEthashProtocolChanges
+		engine  = beacon.New(ethash.NewFaker())
+		signer  = types.LatestSigner(&config)
+		one     = common.BigToHash(big.NewInt(1))
+	)
+	// slotter writes zero over a non-zero slot 0: a cold reset costs 5000 gas.
+	genesis := &core.Genesis{Config: &config, Alloc: types.GenesisAlloc{
+		sender:  {Balance: big.NewInt(params.Ether)},
+		slotter: {Code: program.New().Push(0).Push(0).Op(vm.SSTORE).Op(vm.STOP).Bytes(), Storage: map[common.Hash]common.Hash{{}: one}},
+	}}
+	_, blocks, receipts := core.GenerateChainWithGenesis(genesis, engine, 1, func(i int, b *core.BlockGen) {
+		// The pushes cost 6 gas, leaving 2000 for the SSTORE.
+		tx, err := types.SignTx(types.NewTx(&types.LegacyTx{Nonce: 0, To: &slotter, Gas: params.TxGas + 2006, GasPrice: b.BaseFee()}), signer, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.AddTx(tx)
+	})
+	if receipts[0][0].Status != types.ReceiptStatusFailed {
+		t.Fatal("the SSTORE did not run out of gas")
+	}
+	hooks, err := tracers.LiveDirectory.New(BlockFactsName, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks.OnClose = nil // the chain stops before the read below; the collector must stay
+	valueFramesChain{genesis: genesis, engine: engine, blocks: blocks}.importWith(t, hooks)
+
+	sealed := lookupBlockFacts(blocks[0].Hash())
+	if len(sealed) != 1 {
+		t.Fatalf("%d transactions sealed, want 1", len(sealed))
+	}
+	var pre map[common.Address]struct {
+		Storage map[common.Hash]common.Hash `json:"storage"`
+	}
+	if err := json.Unmarshal(sealed[0].pre, &pre); err != nil {
+		t.Fatal(err)
+	}
+	if got := pre[slotter].Storage[common.Hash{}]; got != one {
+		t.Fatalf("read set slot 0 of the slotter = %s, want %s; read set %s", got, one, sealed[0].pre)
+	}
+}
+
+// BenchmarkImportBlockFacts measures what the collector adds to a block import: the same chain of
+// 100-transaction blocks is imported with no tracer, and with the collector.
 func BenchmarkImportBlockFacts(b *testing.B) {
 	const blocks = 20
-	for _, bc := range []struct {
-		name   string
-		frames bool
-	}{{"diff-only", false}, {"diff-and-frames", true}} {
-		b.Run(bc.name, func(b *testing.B) {
+	for _, traced := range []bool{false, true} {
+		name := map[bool]string{false: "no-tracer", true: "collector"}[traced]
+		b.Run(name, func(b *testing.B) {
 			vc := newValueFramesChain(b, blocks, 20)
 			b.ResetTimer()
 			for range b.N {
 				b.StopTimer()
 				activeBlockFacts.Store(nil)
-				hooks, err := tracers.LiveDirectory.New(BlockFactsName, json.RawMessage(`{}`))
-				if err != nil {
-					b.Fatal(err)
-				}
-				if !bc.frames {
-					hooks.OnEnter, hooks.OnExit = nil, nil
+				var hooks *tracing.Hooks
+				if traced {
+					var err error
+					if hooks, err = tracers.LiveDirectory.New(BlockFactsName, json.RawMessage(`{}`)); err != nil {
+						b.Fatal(err)
+					}
 				}
 				options := core.DefaultConfig().WithStateScheme(rawdb.PathScheme)
 				options.VmConfig = vm.Config{Tracer: hooks}

@@ -4,18 +4,20 @@
 // The diff is geth's prestateTracer in diff mode without code, the exact payload the indexer
 // requests from debug_traceBlockByHash. Serving it from here spares the node a second execution.
 // Next to the diff, each transaction keeps its value frames: the native-coin transfers made by
-// call frames that did not revert.
+// call frames that did not revert. It also keeps its read set, the default-mode prestate, and its
+// call trace, geth's callTracer. The clickBlockTraces tracer serves those with the diff.
 package live
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
-	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -30,13 +32,19 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// BlockFactsName is the live tracer name for --vmtrace.
+// BlockFactsName is the live tracer name for --vmtrace, and the tracer that serves the diffs and
+// the value frames.
 const BlockFactsName = "clickBlockFacts"
 
-const blockFactsCapacity = 1024
+// BlockTracesName is the tracer that serves each transaction's diff, read set and call trace.
+const BlockTracesName = "clickBlockTraces"
 
 // blockFactsPrestateConfig must match BlockDiff::tracer_options in the indexer.
 var blockFactsPrestateConfig = json.RawMessage(`{"diffMode":true,"disableCode":true}`)
+
+// blockFactsReadSetConfig is the indexer's witness request: the prestate of every account and
+// slot the transaction touched, without code.
+var blockFactsReadSetConfig = json.RawMessage(`{"diffMode":false,"disableCode":true}`)
 
 var (
 	blockFactsSealed     = metrics.NewRegisteredCounter("click/blockfacts/sealed", nil)
@@ -50,6 +58,12 @@ var (
 	blockFactsFramesMiss    = metrics.NewRegisteredCounter("click/blockfacts/frames_miss", nil)    // block not in the buffer
 	blockFactsFramesRefused = metrics.NewRegisteredCounter("click/blockfacts/frames_refused", nil) // block buffered, a tx's frames failed
 	blockFactsFramesFailed  = metrics.NewRegisteredCounter("click/blockfacts/frames_failed", nil)  // per tx, when it is recorded
+
+	// The clickBlockTraces counters.
+	blockTracesServed  = metrics.NewRegisteredCounter("click/blockfacts/traces_served", nil)
+	blockTracesMiss    = metrics.NewRegisteredCounter("click/blockfacts/traces_miss", nil)    // block in neither tier
+	blockTracesRefused = metrics.NewRegisteredCounter("click/blockfacts/traces_refused", nil) // block held, a tx's trace failed
+	blockTracesFailed  = metrics.NewRegisteredCounter("click/blockfacts/traces_failed", nil)  // per tx, when it is recorded
 )
 
 // activeBlockFacts is the process's one collector. The API reaches it here, because the live
@@ -90,6 +104,71 @@ const (
 	FrameSelfdestruct FrameKind = "selfdestruct"
 )
 
+// BlockTracesTx is one transaction's answer to the clickBlockTraces tracer.
+type BlockTracesTx struct {
+	TxHash common.Hash       `json:"txHash"`
+	Result BlockTracesResult `json:"result"`
+}
+
+// BlockTracesResult is one transaction's diff, read set and call trace.
+type BlockTracesResult struct {
+	// Diff is the prestate diff, byte for byte the result of the prestate answer.
+	Diff json.RawMessage `json:"diff"`
+	// Pre is the default-mode prestate: each account and slot the transaction touched, as it
+	// started. It also holds a slot whose opcode ran out of gas, which geth's tracer leaves out.
+	Pre json.RawMessage `json:"pre"`
+	// Calls is the callTracer result, flattened: every frame in entry order, with its depth. A
+	// flat list keeps the answer's nesting shallow, however deep the calls go.
+	Calls []FlatCallFrame `json:"calls"`
+}
+
+// FlatCallFrame is one callTracer frame without its children, at its call depth. The top frame
+// is at depth 0.
+type FlatCallFrame struct {
+	Type         string          `json:"type"`
+	From         common.Address  `json:"from"`
+	Gas          hexutil.Uint64  `json:"gas"`
+	GasUsed      hexutil.Uint64  `json:"gasUsed"`
+	To           *common.Address `json:"to,omitempty"`
+	Input        hexutil.Bytes   `json:"input"`
+	Output       hexutil.Bytes   `json:"output,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	RevertReason string          `json:"revertReason,omitempty"`
+	Value        *hexutil.Big    `json:"value,omitempty"`
+	Depth        int             `json:"depth"`
+}
+
+// nestedCallFrame is callTracer's frame as it marshals it, with its children.
+type nestedCallFrame struct {
+	FlatCallFrame
+	Calls []nestedCallFrame `json:"calls,omitempty"`
+}
+
+// flattenCalls lists the frames of the callTracer result raw in entry order, each at its depth.
+func flattenCalls(raw json.RawMessage) ([]FlatCallFrame, error) {
+	var top nestedCallFrame
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, err
+	}
+	var out []FlatCallFrame
+	type open struct {
+		frame *nestedCallFrame
+		depth int
+	}
+	pending := []open{{&top, 0}}
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		flat := next.frame.FlatCallFrame
+		flat.Depth = next.depth
+		out = append(out, flat)
+		for i := len(next.frame.Calls) - 1; i >= 0; i-- {
+			pending = append(pending, open{&next.frame.Calls[i], next.depth + 1})
+		}
+	}
+	return out, nil
+}
+
 // ValueFrame is one native-coin transfer made by one call frame.
 type ValueFrame struct {
 	Kind  FrameKind      `json:"kind"`
@@ -105,6 +184,10 @@ type txFacts struct {
 	// diff still is. A transaction that moved no coin has framesOK set and no frames.
 	framesOK bool
 	frames   []ValueFrame
+	// pre is the read set and calls the call trace. Each is nil when its tracer failed, and the
+	// block is then not served to clickBlockTraces.
+	pre   json.RawMessage
+	calls json.RawMessage
 }
 
 // sealedTx is one transaction of a sealed block.
@@ -114,8 +197,12 @@ type sealedTx struct {
 }
 
 type blockFactsConfig struct {
-	// Capacity is how many recent blocks stay servable.
-	Capacity int `json:"capacity"`
+	// MemorySeconds is how long, in block time, memory holds a sealed block.
+	MemorySeconds int `json:"memorySeconds"`
+	// DiskSeconds is how long, in block time, disk holds a sealed block.
+	DiskSeconds int `json:"diskSeconds"`
+	// DiskPath is the disk tier's directory. Empty turns the disk tier off.
+	DiskPath string `json:"diskPath"`
 }
 
 // blockFactsCollector builds each block's facts as the block executes.
@@ -126,6 +213,9 @@ type blockFactsCollector struct {
 
 	block   *types.Block    // block executing now, from OnBlockStart
 	tx      *tracers.Tracer // prestate tracer of the transaction executing now
+	pre     *tracers.Tracer // read-set tracer of the transaction executing now
+	calls   *tracers.Tracer // call tracer of the transaction executing now
+	entered bool            // the call tracer saw the transaction's top frame
 	txHash  common.Hash
 	pending map[common.Hash]txFacts // facts of transactions that succeeded, by tx hash
 
@@ -135,28 +225,40 @@ type blockFactsCollector struct {
 	marks        []int
 	framesBroken bool // the frame hooks went out of step, so frames are not trusted
 
-	mu       sync.RWMutex
-	blocks   map[common.Hash][]sealedTx
-	ring     []common.Hash // block hashes in insertion order; the oldest is evicted first
-	next     int
-	capacity int
+	store *blockStore
 }
 
 func newBlockFactsCollector(raw json.RawMessage) (*tracing.Hooks, error) {
-	cfg := blockFactsConfig{Capacity: blockFactsCapacity}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("blockfacts: parse config: %w", err)
+	cfg := blockFactsConfig{
+		MemorySeconds: int(defaultMemoryWindow / time.Second),
+		DiskSeconds:   int(defaultDiskWindow / time.Second),
 	}
-	if cfg.Capacity <= 0 {
-		return nil, fmt.Errorf("blockfacts: capacity must be positive, got %d", cfg.Capacity)
+	if len(raw) != 0 {
+		// An unknown key is an error, so a setting this build no longer reads, such as capacity,
+		// stops the node instead of being ignored.
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil {
+			return nil, fmt.Errorf("blockfacts: parse config: %w", err)
+		}
+	}
+	if cfg.MemorySeconds <= 0 || cfg.DiskSeconds <= 0 {
+		return nil, fmt.Errorf("blockfacts: windows must be positive, got memory %ds and disk %ds", cfg.MemorySeconds, cfg.DiskSeconds)
+	}
+	store, err := newBlockStore(storeConfig{
+		memoryWindow: time.Duration(cfg.MemorySeconds) * time.Second,
+		diskWindow:   time.Duration(cfg.DiskSeconds) * time.Second,
+		diskPath:     cfg.DiskPath,
+	})
+	if err != nil {
+		return nil, err
 	}
 	c := &blockFactsCollector{
-		pending:  make(map[common.Hash]txFacts),
-		blocks:   make(map[common.Hash][]sealedTx, cfg.Capacity),
-		ring:     make([]common.Hash, cfg.Capacity),
-		capacity: cfg.Capacity,
+		pending: make(map[common.Hash]txFacts),
+		store:   store,
 	}
 	if !activeBlockFacts.CompareAndSwap(nil, c) {
+		store.close()
 		return nil, errors.New("blockfacts: a collector already exists in this process")
 	}
 	return &tracing.Hooks{
@@ -168,7 +270,14 @@ func newBlockFactsCollector(raw json.RawMessage) (*tracing.Hooks, error) {
 		OnExit:           c.onExit,
 		OnBlockStart:     c.onBlockStart,
 		OnBlockEnd:       c.onBlockEnd,
+		OnClose:          c.onClose,
 	}, nil
+}
+
+// onClose frees the process's collector slot, so no request reaches the store, then closes it.
+func (c *blockFactsCollector) onClose() {
+	activeBlockFacts.CompareAndSwap(c, nil)
+	c.store.close()
 }
 
 func (c *blockFactsCollector) onBlockchainInit(chainConfig *params.ChainConfig) {
@@ -186,24 +295,78 @@ func (c *blockFactsCollector) onTxStart(env *tracing.VMContext, tx *types.Transa
 		return
 	}
 	c.tx = t
-	if t.OnTxStart != nil {
-		t.OnTxStart(env, tx, from)
+	c.entered = false
+	c.pre = c.newTxTracer("prestateTracer", blockFactsReadSetConfig)
+	c.calls = c.newTxTracer("callTracer", nil)
+	for _, t := range c.txTracers() {
+		if t.OnTxStart != nil {
+			t.OnTxStart(env, tx, from)
+		}
 	}
 }
 
+// newTxTracer starts tracer name for the transaction executing now. A tracer that does not start
+// leaves that transaction out of clickBlockTraces.
+func (c *blockFactsCollector) newTxTracer(name string, cfg json.RawMessage) *tracers.Tracer {
+	t, err := tracers.DefaultDirectory.New(name, &tracers.Context{TxHash: c.txHash}, cfg, c.chainConfig)
+	if err != nil {
+		log.Error("blockfacts: tracer unavailable", "tracer", name, "tx", c.txHash, "err", err)
+		blockTracesFailed.Inc(1)
+		return nil
+	}
+	return t
+}
+
+// txTracers returns the tracers of the transaction executing now that started.
+func (c *blockFactsCollector) txTracers() []*tracers.Tracer {
+	out := make([]*tracers.Tracer, 0, 3)
+	for _, t := range []*tracers.Tracer{c.tx, c.pre, c.calls} {
+		if t != nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// txResult ends t and returns its result, or nil when it failed.
+func (c *blockFactsCollector) txResult(name string, t *tracers.Tracer) json.RawMessage {
+	if t == nil {
+		return nil
+	}
+	result, err := t.GetResult()
+	if err != nil {
+		log.Error("blockfacts: tracer result unavailable", "tracer", name, "tx", c.txHash, "err", err)
+		blockTracesFailed.Inc(1)
+		return nil
+	}
+	return result
+}
+
 func (c *blockFactsCollector) onTxEnd(receipt *types.Receipt, err error) {
-	t := c.tx
-	c.tx = nil
+	// callTracer indexes the top frame at the end, so a tracer that saw none would panic. A
+	// transaction the producer dropped before the EVM ran it has no frame, and that is no failure.
+	if c.calls != nil && !c.entered {
+		if err == nil {
+			log.Error("blockfacts: the call tracer saw no frame", "tx", c.txHash)
+			blockTracesFailed.Inc(1)
+		}
+		c.calls = nil
+	}
+	t, pre, calls := c.tx, c.pre, c.calls
+	for _, tt := range c.txTracers() {
+		if tt.OnTxEnd != nil {
+			tt.OnTxEnd(receipt, err)
+		}
+	}
+	c.tx, c.pre, c.calls = nil, nil, nil
 	if t == nil {
 		return
-	}
-	if t.OnTxEnd != nil {
-		t.OnTxEnd(receipt, err)
 	}
 	// An error means the block producer dropped the transaction, so it has no diff to keep.
 	if err != nil {
 		return
 	}
+	preResult, callsResult := c.txResult("prestateTracer", pre), c.txResult("callTracer", calls)
 	result, rerr := t.GetResult()
 	if rerr != nil {
 		log.Error("blockfacts: prestate result unavailable", "tx", c.txHash, "err", rerr)
@@ -213,14 +376,14 @@ func (c *blockFactsCollector) onTxEnd(receipt *types.Receipt, err error) {
 	if c.framesBroken || len(c.marks) != 0 {
 		log.Error("blockfacts: call frames out of step, frames not served", "tx", c.txHash, "open", len(c.marks))
 		blockFactsFramesFailed.Inc(1)
-		c.pending[c.txHash] = txFacts{diff: result}
+		c.pending[c.txHash] = txFacts{diff: result, pre: preResult, calls: callsResult}
 		return
 	}
 	var frames []ValueFrame
 	if len(c.frames) > 0 {
 		frames = append(make([]ValueFrame, 0, len(c.frames)), c.frames...)
 	}
-	c.pending[c.txHash] = txFacts{diff: result, framesOK: true, frames: frames}
+	c.pending[c.txHash] = txFacts{diff: result, framesOK: true, frames: frames, pre: preResult, calls: callsResult}
 }
 
 func (c *blockFactsCollector) resetFrames() {
@@ -234,6 +397,10 @@ func (c *blockFactsCollector) resetFrames() {
 func (c *blockFactsCollector) onEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
 	if c.tx == nil {
 		return
+	}
+	if t := c.calls; t != nil && t.OnEnter != nil {
+		t.OnEnter(depth, typ, from, to, input, gas, value)
+		c.entered = true
 	}
 	c.marks = append(c.marks, len(c.frames))
 	var kind FrameKind
@@ -264,6 +431,9 @@ func (c *blockFactsCollector) onExit(depth int, output []byte, gasUsed uint64, e
 	if c.tx == nil {
 		return
 	}
+	if t := c.calls; t != nil && t.OnExit != nil {
+		t.OnExit(depth, output, gasUsed, err, reverted)
+	}
 	n := len(c.marks)
 	if n == 0 {
 		log.Error("blockfacts: call frame exit without entry", "tx", c.txHash, "depth", depth)
@@ -277,8 +447,23 @@ func (c *blockFactsCollector) onExit(depth int, output []byte, gasUsed uint64, e
 	}
 }
 
+// onOpcode feeds each transaction tracer. The read-set tracer also sees a failed SLOAD or SSTORE as
+// if it had not failed. Such an opcode has already read its slot to price its gas, and geth's
+// tracer skips every opcode with an error, so the slot would be missing from the read set. Every
+// other failed opcode reaches it as it is: a failed CREATE, for one, must not mark an address
+// created.
 func (c *blockFactsCollector) onOpcode(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
 	if t := c.tx; t != nil && t.OnOpcode != nil {
+		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
+	}
+	if t := c.pre; t != nil && t.OnOpcode != nil {
+		readErr := err
+		if code := vm.OpCode(op); code == vm.SLOAD || code == vm.SSTORE {
+			readErr = nil
+		}
+		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, readErr)
+	}
+	if t := c.calls; t != nil && t.OnOpcode != nil {
 		t.OnOpcode(pc, op, gas, cost, scope, rData, depth, err)
 	}
 }
@@ -324,33 +509,21 @@ func (c *blockFactsCollector) seal(block *types.Block) {
 		facts[i] = sealedTx{hash: tx.Hash(), txFacts: f}
 	}
 
-	hash := block.Hash()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	// A reorg can rebuild a block already buffered; it keeps its ring slot.
-	if _, ok := c.blocks[hash]; ok {
-		c.blocks[hash] = facts
-		blockFactsSealed.Inc(1)
-		return
-	}
-	if evicted := c.ring[c.next]; evicted != (common.Hash{}) {
-		delete(c.blocks, evicted)
-	}
-	c.ring[c.next] = hash
-	c.next = (c.next + 1) % c.capacity
-	c.blocks[hash] = facts
+	c.store.put(&sealedBlock{hash: block.Hash(), time: block.Time(), txs: facts})
 	blockFactsSealed.Inc(1)
 }
 
-// lookupBlockFacts returns the facts of the block with hash, or nil when it is not buffered.
+// lookupBlockFacts returns the facts of the block with hash, or nil when neither tier holds it.
 func lookupBlockFacts(hash common.Hash) []sealedTx {
 	c := activeBlockFacts.Load()
 	if c == nil {
 		return nil
 	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.blocks[hash]
+	b := c.store.get(hash)
+	if b == nil {
+		return nil
+	}
+	return b.txs
 }
 
 // BlockFactsDebugAPI overrides debug_traceBlockByHash. It answers the indexer's prestate diff
@@ -373,7 +546,34 @@ func NewBlockFactsDebugAPI(live *tracers.API) *BlockFactsDebugAPI {
 // answer's shape. Only the buffer holds the clickBlockFacts answer, so a miss there is an error,
 // and so is a block with any transaction whose frames failed, and a request with options.
 func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.Hash, config *tracers.TraceConfig) (any, error) {
-	isFacts, err := blockFactsTraceConfig(config)
+	isTraces, err := namedTraceConfig(config, BlockTracesName)
+	if err != nil {
+		return nil, err
+	}
+	if isTraces {
+		facts := lookupBlockFacts(hash)
+		if facts == nil {
+			blockTracesMiss.Inc(1)
+			return nil, fmt.Errorf("%s: block %s is in neither tier", BlockTracesName, hash)
+		}
+		out := make([]BlockTracesTx, len(facts))
+		for i, f := range facts {
+			if f.pre == nil || f.calls == nil {
+				blockTracesRefused.Inc(1)
+				return nil, fmt.Errorf("%s: block %s: transaction %s has no trusted trace", BlockTracesName, hash, f.hash)
+			}
+			calls, err := flattenCalls(f.calls)
+			if err != nil {
+				log.Error("blockfacts: a recorded call trace does not flatten", "block", hash, "tx", f.hash, "err", err)
+				blockTracesRefused.Inc(1)
+				return nil, fmt.Errorf("%s: block %s: transaction %s: call trace: %w", BlockTracesName, hash, f.hash, err)
+			}
+			out[i] = BlockTracesTx{TxHash: f.hash, Result: BlockTracesResult{Diff: f.diff, Pre: f.pre, Calls: calls}}
+		}
+		blockTracesServed.Inc(1)
+		return out, nil
+	}
+	isFacts, err := namedTraceConfig(config, BlockFactsName)
 	if err != nil {
 		return nil, err
 	}
@@ -412,21 +612,21 @@ func (a *BlockFactsDebugAPI) TraceBlockByHash(ctx context.Context, hash common.H
 	return a.live.TraceBlockByHash(ctx, hash, config)
 }
 
-// blockFactsTraceConfig reports whether config asks for the clickBlockFacts tracer. That tracer
-// takes no options, so a request with any is an error. The timeout is ignored, as for the
-// prestate request.
-func blockFactsTraceConfig(config *tracers.TraceConfig) (bool, error) {
-	if config == nil || config.Tracer == nil || *config.Tracer != BlockFactsName {
+// namedTraceConfig reports whether config asks for the tracer name, clickBlockFacts or
+// clickBlockTraces. Those tracers take no options, so a request with any is an error. The timeout
+// is ignored, as for the prestate request.
+func namedTraceConfig(config *tracers.TraceConfig, name string) (bool, error) {
+	if config == nil || config.Tracer == nil || *config.Tracer != name {
 		return false, nil
 	}
 	var opts map[string]any
 	if len(config.TracerConfig) != 0 {
 		if err := json.Unmarshal(config.TracerConfig, &opts); err != nil {
-			return true, fmt.Errorf("blockfacts: %s tracerConfig: %w", BlockFactsName, err)
+			return true, fmt.Errorf("blockfacts: %s tracerConfig: %w", name, err)
 		}
 	}
 	if (config.Config != nil && *config.Config != (logger.Config{})) || len(opts) != 0 {
-		return true, fmt.Errorf("blockfacts: %s takes no options", BlockFactsName)
+		return true, fmt.Errorf("blockfacts: %s takes no options", name)
 	}
 	return true, nil
 }
