@@ -283,3 +283,12 @@ func TestConfigRefusesAnUnknownKey(t *testing.T) {
 		t.Fatal("a config with capacity started a collector")
 	}
 }
+
+func TestClosingTheStoreTwiceDoesNothing(t *testing.T) {
+	store, err := newBlockStore(storeConfig{memoryWindow: time.Second, diskWindow: time.Hour, diskPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.close()
+	store.close()
+}
