@@ -274,10 +274,10 @@ func newBlockFactsCollector(raw json.RawMessage) (*tracing.Hooks, error) {
 	}, nil
 }
 
-// onClose closes the store and frees the process's collector slot.
+// onClose frees the process's collector slot, so no request reaches the store, then closes it.
 func (c *blockFactsCollector) onClose() {
-	c.store.close()
 	activeBlockFacts.CompareAndSwap(c, nil)
+	c.store.close()
 }
 
 func (c *blockFactsCollector) onBlockchainInit(chainConfig *params.ChainConfig) {
@@ -343,10 +343,13 @@ func (c *blockFactsCollector) txResult(name string, t *tracers.Tracer) json.RawM
 }
 
 func (c *blockFactsCollector) onTxEnd(receipt *types.Receipt, err error) {
-	// callTracer indexes the top frame at the end, so a tracer that saw none would panic.
+	// callTracer indexes the top frame at the end, so a tracer that saw none would panic. A
+	// transaction the producer dropped before the EVM ran it has no frame, and that is no failure.
 	if c.calls != nil && !c.entered {
-		log.Error("blockfacts: the call tracer saw no frame", "tx", c.txHash)
-		blockTracesFailed.Inc(1)
+		if err == nil {
+			log.Error("blockfacts: the call tracer saw no frame", "tx", c.txHash)
+			blockTracesFailed.Inc(1)
+		}
 		c.calls = nil
 	}
 	t, pre, calls := c.tx, c.pre, c.calls

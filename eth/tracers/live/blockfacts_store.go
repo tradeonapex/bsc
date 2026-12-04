@@ -3,10 +3,12 @@ package live
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
+	cockroachpebble "github.com/cockroachdb/pebble"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/pebble"
@@ -138,8 +140,13 @@ func (s *blockStore) get(hash common.Hash) *sealedBlock {
 		return b
 	}
 	raw, err := s.disk.Get(blockKey(hash))
+	if errors.Is(err, cockroachpebble.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
-		return nil // not on disk
+		log.Error("blockfacts: disk read failed", "hash", hash, "err", err)
+		blockFactsDiskFailed.Inc(1)
+		return nil
 	}
 	b, err = decodeSealedBlock(hash, raw)
 	if err != nil {
