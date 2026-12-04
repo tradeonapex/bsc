@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cockroachpebble "github.com/cockroachdb/pebble"
@@ -74,6 +75,7 @@ type blockStore struct {
 	writes chan *sealedBlock
 	quit   chan struct{}
 	done   sync.WaitGroup
+	closed atomic.Bool
 }
 
 func newBlockStore(cfg storeConfig) (*blockStore, error) {
@@ -158,9 +160,10 @@ func (s *blockStore) get(hash common.Hash) *sealedBlock {
 	return b
 }
 
-// close stops the disk writer after it writes what is queued, and closes the disk tier.
+// close stops the disk writer after it writes what is queued, and closes the disk tier. A second
+// call does nothing.
 func (s *blockStore) close() {
-	if s.disk == nil {
+	if s.disk == nil || !s.closed.CompareAndSwap(false, true) {
 		return
 	}
 	close(s.quit)
