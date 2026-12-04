@@ -170,7 +170,7 @@ func TestValueFrames(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newTestCollector(t, 4)
+			c := newTestCollector(t)
 			tx := testBlock(1, 0).Transactions()[0]
 			runTestTx(c, tx, tc.events, nil)
 			got, ok := c.pending[tx.Hash()]
@@ -185,7 +185,7 @@ func TestValueFrames(t *testing.T) {
 }
 
 func TestValueFramesResetBetweenTransactions(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	txs := testBlock(1, 0, 1).Transactions()
 	runTestTx(c, txs[0], []frameEvent{enter(vm.CALL, addrSender, addrA, 1), exit()}, nil)
 	runTestTx(c, txs[1], []frameEvent{enter(vm.CALL, addrSender, addrB, 2), exit()}, nil)
@@ -198,7 +198,7 @@ func TestValueFramesResetBetweenTransactions(t *testing.T) {
 }
 
 func TestFramesOutsideTransactionAreIgnored(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	// A system call, such as the parent block hash contract, runs with no transaction open.
 	c.onEnter(0, byte(vm.CALL), addrSender, addrA, nil, 0, big.NewInt(1))
 	c.onExit(0, nil, 0, nil, false)
@@ -218,7 +218,7 @@ func TestFramesOutOfStepKeepDiffAndFailFrames(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newTestCollector(t, 4)
+			c := newTestCollector(t)
 			tx := testBlock(1, 0).Transactions()[0]
 			runTestTx(c, tx, tc.events, nil)
 			got, ok := c.pending[tx.Hash()]
@@ -235,7 +235,7 @@ func TestFramesOutOfStepKeepDiffAndFailFrames(t *testing.T) {
 // TestFailedFramesKeepPrestateAnswer seals a block whose second transaction's frame hooks went out
 // of step. The prestate answer is unchanged, and only the clickBlockFacts answer is refused.
 func TestFailedFramesKeepPrestateAnswer(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 0, 1)
 	txs := block.Transactions()
 	c.onBlockStart(tracing.BlockEvent{Block: block})
@@ -271,7 +271,7 @@ func TestFailedFramesKeepPrestateAnswer(t *testing.T) {
 }
 
 func TestFailedTransactionRecordsNoFrames(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	tx := testBlock(1, 0).Transactions()[0]
 	runTestTx(c, tx, []frameEvent{enter(vm.CALL, addrSender, addrA, 1), exit()}, errors.New("nonce too low"))
 	if _, ok := c.pending[tx.Hash()]; ok {
@@ -282,7 +282,7 @@ func TestFailedTransactionRecordsNoFrames(t *testing.T) {
 // sealFramesBlock seals a two-transaction block whose first transaction moves value.
 func sealFramesBlock(t *testing.T) *types.Block {
 	t.Helper()
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 0, 1)
 	txs := block.Transactions()
 	c.onBlockStart(tracing.BlockEvent{Block: block})
@@ -347,7 +347,7 @@ func TestBlockFactsAnswerCarriesDiffAndFrames(t *testing.T) {
 }
 
 func TestBlockFactsAnswerMissIsAnError(t *testing.T) {
-	newTestCollector(t, 4)
+	newTestCollector(t)
 	// live is nil: a request that reached it would panic, so an error proves the buffer answered.
 	_, err := NewBlockFactsDebugAPI(nil).TraceBlockByHash(context.Background(), common.HexToHash("0x01"), traceConfig(t, `{"tracer":"clickBlockFacts"}`))
 	if err == nil {
@@ -373,9 +373,9 @@ func TestBlockFactsTraceConfig(t *testing.T) {
 		{"chain overrides", `{"tracer":"clickBlockFacts","overrides":{"chainId":1}}`, true, true},
 	}
 	for _, tc := range cases {
-		got, err := blockFactsTraceConfig(traceConfig(t, tc.body))
+		got, err := namedTraceConfig(traceConfig(t, tc.body), BlockFactsName)
 		if got != tc.want || (err != nil) != tc.wantErr {
-			t.Errorf("%s: blockFactsTraceConfig = %v, %v; want %v, error %v", tc.name, got, err, tc.want, tc.wantErr)
+			t.Errorf("%s: namedTraceConfig = %v, %v; want %v, error %v", tc.name, got, err, tc.want, tc.wantErr)
 		}
 	}
 }
@@ -414,7 +414,7 @@ func TestBlockFactsRequestsLeavePrestateCounters(t *testing.T) {
 }
 
 func TestValueFrameCopiesValue(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	tx := testBlock(1, 0).Transactions()[0]
 	beginTestTx(c, tx)
 	value := big.NewInt(1000)

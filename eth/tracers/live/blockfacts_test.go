@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -14,22 +15,24 @@ import (
 	"github.com/ethereum/go-ethereum/eth/tracers"
 )
 
-func newTestCollector(t *testing.T, capacity int) *blockFactsCollector {
+func newTestCollector(t *testing.T) *blockFactsCollector {
 	t.Helper()
 	activeBlockFacts.Store(nil)
 	t.Cleanup(func() { activeBlockFacts.Store(nil) })
-	if _, err := newBlockFactsCollector(json.RawMessage(`{"capacity":` + big.NewInt(int64(capacity)).String() + `}`)); err != nil {
+	if _, err := newBlockFactsCollector(json.RawMessage(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	return activeBlockFacts.Load()
 }
 
+// testBlock is block number, with header time number, holding one transaction per nonce.
 func testBlock(number int64, nonces ...uint64) *types.Block {
 	txs := make(types.Transactions, len(nonces))
 	for i, n := range nonces {
 		txs[i] = types.NewTx(&types.LegacyTx{Nonce: n, GasPrice: big.NewInt(1), Gas: 21000})
 	}
-	return types.NewBlockWithHeader(&types.Header{Number: big.NewInt(number)}).WithBody(types.Body{Transactions: txs})
+	header := &types.Header{Number: big.NewInt(number), Time: uint64(number)}
+	return types.NewBlockWithHeader(header).WithBody(types.Body{Transactions: txs})
 }
 
 func factsDiff(s string) txFacts {
@@ -37,7 +40,7 @@ func factsDiff(s string) txFacts {
 }
 
 func TestSealKeepsOnlyBlockTransactionsInOrder(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 1, 2)
 	txs := block.Transactions()
 	c.pending[txs[1].Hash()] = factsDiff("b")
@@ -56,7 +59,7 @@ func TestSealKeepsOnlyBlockTransactionsInOrder(t *testing.T) {
 }
 
 func TestSealSkipsBlockWithMissingTransaction(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 1, 2)
 	c.pending[block.Transactions()[0].Hash()] = factsDiff("a")
 
@@ -70,20 +73,73 @@ func TestSealSkipsBlockWithMissingTransaction(t *testing.T) {
 	}
 }
 
-func TestRingEvictsOldestAndKeepsResealedSlot(t *testing.T) {
-	c := newTestCollector(t, 2)
-	b1, b2, b3 := testBlock(1), testBlock(2), testBlock(3)
-
-	sealViaHooks(c, b1)
-	sealViaHooks(c, b2)
-	sealViaHooks(c, b2) // a reorg rebuilt b2; it must not take a second slot
-	sealViaHooks(c, b3)
-
-	if lookupBlockFacts(b1.Hash()) != nil {
-		t.Fatal("oldest block not evicted")
+func TestMemoryEvictsByBlockTimeAndKeepsAResealedBlockOnce(t *testing.T) {
+	store, err := newBlockStore(storeConfig{memoryWindow: 2 * time.Second, diskWindow: time.Hour})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if lookupBlockFacts(b2.Hash()) == nil || lookupBlockFacts(b3.Hash()) == nil {
-		t.Fatal("recent blocks missing")
+	b1, b2, b3, b5 := testBlock(1), testBlock(2), testBlock(3), testBlock(5)
+	for _, b := range []*types.Block{b1, b2, b2, b3, b5} { // a reorg rebuilt b2
+		store.put(&sealedBlock{hash: b.Hash(), time: b.Time()})
+	}
+	// Block 5 is newest, so the window keeps times 3 to 5.
+	if store.get(b1.Hash()) != nil || store.get(b2.Hash()) != nil {
+		t.Fatal("blocks older than the window stay in memory")
+	}
+	if store.get(b3.Hash()) == nil || store.get(b5.Hash()) == nil {
+		t.Fatal("blocks inside the window are missing")
+	}
+	if len(store.order) != 2 {
+		t.Fatalf("memory holds %d entries, want 2", len(store.order))
+	}
+}
+
+func TestDiskServesWhatMemoryEvictedAndSurvivesARestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := storeConfig{memoryWindow: time.Second, diskWindow: time.Hour, diskPath: dir}
+	store, err := newBlockStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, newer := testBlock(1, 0), testBlock(10)
+	tx := sealedTx{hash: old.Transactions()[0].Hash(), txFacts: factsDiff("a")}
+	tx.pre, tx.calls = json.RawMessage(`{"pre":1}`), json.RawMessage(`{"calls":1}`)
+	store.put(&sealedBlock{hash: old.Hash(), time: old.Time(), txs: []sealedTx{tx}})
+	store.put(&sealedBlock{hash: newer.Hash(), time: newer.Time()})
+	store.close() // writes what is queued
+
+	store, err = newBlockStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	got := store.get(old.Hash())
+	if got == nil || len(got.txs) != 1 {
+		t.Fatalf("disk lost the evicted block: %+v", got)
+	}
+	if g := got.txs[0]; g.hash != tx.hash || string(g.diff) != string(tx.diff) || string(g.pre) != `{"pre":1}` || string(g.calls) != `{"calls":1}` || !g.framesOK {
+		t.Fatalf("disk changed the facts: %+v", g)
+	}
+}
+
+func TestDiskPrunesBlocksOlderThanItsWindow(t *testing.T) {
+	store, err := newBlockStore(storeConfig{memoryWindow: time.Second, diskWindow: 10 * time.Second, diskPath: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	old, kept := testBlock(5), testBlock(20)
+	store.write(&sealedBlock{hash: old.Hash(), time: old.Time()})
+	store.write(&sealedBlock{hash: kept.Hash(), time: kept.Time()})
+	store.prune(25) // the window keeps times 15 to 25
+	if _, err := store.disk.Get(blockKey(old.Hash())); err == nil {
+		t.Fatal("a block older than the window stays on disk")
+	}
+	if _, err := store.disk.Get(blockKey(kept.Hash())); err != nil {
+		t.Fatal("a block inside the window left the disk")
+	}
+	if ok, _ := store.disk.Has(timeKey(old.Time(), old.Hash())); ok {
+		t.Fatal("the pruned block's time key stays")
 	}
 }
 
@@ -124,7 +180,7 @@ func TestSealedTraceConfigMatchesOnlyTheRecordedTrace(t *testing.T) {
 }
 
 func TestTraceBlockByHashServesSealedBlock(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 0, 1)
 	for _, tx := range block.Transactions() {
 		c.pending[tx.Hash()] = factsDiff(tx.Hash().Hex())
@@ -155,7 +211,7 @@ func sealViaHooks(c *blockFactsCollector, block *types.Block) {
 }
 
 func TestFailedBlockIsNotStored(t *testing.T) {
-	c := newTestCollector(t, 4)
+	c := newTestCollector(t)
 	block := testBlock(1, 0)
 	c.onBlockStart(tracing.BlockEvent{Block: block})
 	c.pending[block.Transactions()[0].Hash()] = factsDiff("a")
@@ -165,5 +221,33 @@ func TestFailedBlockIsNotStored(t *testing.T) {
 	}
 	if len(c.pending) != 0 {
 		t.Fatalf("pending not cleared: %d left", len(c.pending))
+	}
+}
+
+func TestBlockTracesAnswerServesEachTransactionsTraceAndRefusesAnUntracedOne(t *testing.T) {
+	c := newTestCollector(t)
+	traced, untraced := testBlock(1, 0), testBlock(2, 1)
+	f := factsDiff("a")
+	f.pre, f.calls = json.RawMessage(`{"r":1}`), json.RawMessage(`{"c":1}`)
+	c.pending[traced.Transactions()[0].Hash()] = f
+	sealViaHooks(c, traced)
+	c.pending[untraced.Transactions()[0].Hash()] = factsDiff("b")
+	sealViaHooks(c, untraced)
+
+	// live is nil: a request that reached it would panic, so a pass proves the store answered.
+	api := NewBlockFactsDebugAPI(nil)
+	got, err := api.TraceBlockByHash(context.Background(), traced.Hash(), traceConfig(t, `{"tracer":"clickBlockTraces"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txs, ok := got.([]BlockTracesTx)
+	if !ok || len(txs) != 1 || string(txs[0].Result.Pre) != `{"r":1}` || string(txs[0].Result.Calls) != `{"c":1}` || string(txs[0].Result.Diff) != string(f.diff) {
+		t.Fatalf("got %+v, want the sealed diff, read set and calls", got)
+	}
+	if _, err := api.TraceBlockByHash(context.Background(), untraced.Hash(), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
+		t.Fatal("a block with an untraced transaction was served")
+	}
+	if _, err := api.TraceBlockByHash(context.Background(), common.HexToHash("0x01"), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
+		t.Fatal("a block in neither tier was served")
 	}
 }
