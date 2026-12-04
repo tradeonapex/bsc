@@ -255,6 +255,9 @@ func TestBlockTracesAnswerServesEachTransactionsTraceAndRefusesAnUntracedOne(t *
 	if want := "CALL@0 STATICCALL@1 CALL@2out of gas DELEGATECALL@1"; strings.Join(shape, " ") != want {
 		t.Fatalf("frames %v, want %s", shape, want)
 	}
+	if txs[0].Result.Frames == nil || len(txs[0].Result.Frames) != 0 {
+		t.Fatalf("frames %v, want the recorded empty list", txs[0].Result.Frames)
+	}
 	if _, err := api.TraceBlockByHash(context.Background(), untraced.Hash(), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
 		t.Fatal("a block with an untraced transaction was served")
 	}
@@ -291,4 +294,18 @@ func TestClosingTheStoreTwiceDoesNothing(t *testing.T) {
 	}
 	store.close()
 	store.close()
+}
+
+func TestBlockTracesRefuseABlockWhoseFramesFailed(t *testing.T) {
+	c := newTestCollector(t)
+	block := testBlock(1, 0)
+	f := factsDiff("a")
+	f.pre = json.RawMessage(`{}`)
+	f.calls = json.RawMessage(`{"type":"CALL","from":"0x00000000000000000000000000000000000000a1","input":"0x"}`)
+	f.framesOK = false
+	c.pending[block.Transactions()[0].Hash()] = f
+	sealViaHooks(c, block)
+	if _, err := NewBlockFactsDebugAPI(nil).TraceBlockByHash(context.Background(), block.Hash(), traceConfig(t, `{"tracer":"clickBlockTraces"}`)); err == nil {
+		t.Fatal("a block whose frames failed was served")
+	}
 }
